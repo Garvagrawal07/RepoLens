@@ -1,0 +1,6 @@
+{
+  "name": "RepoLens",
+  "description": "Paste any public GitHub repository URL to inspect its structure, analyze its architecture with Gemini, and interact with a live generated simulation right inside an embedded preview pane.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
