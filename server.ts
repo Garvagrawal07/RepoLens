@@ -11,7 +11,6 @@ import {
   refineSimulation,
   researchRepositoryWithSearch,
 } from './server/gemini.ts';
-import { setupAuth } from './server/auth.ts';
 import { rateLimit } from './server/rateLimit.ts';
 import type {
   BuildStreamEvent,
@@ -24,7 +23,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  process.env.NODE_ENV === 'production'
+    ? Number(process.env.PORT) || 3000
+    : 3000;
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
@@ -38,8 +40,6 @@ app.use((_req, res, next) => {
   next();
 });
 
-setupAuth(app);
-
 function writeSse(res: Response, payload: BuildStreamEvent | ResearchStreamEvent): void {
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
@@ -48,7 +48,9 @@ function writeSse(res: Response, payload: BuildStreamEvent | ResearchStreamEvent
 // (req 'close' fires as soon as the body is read, so it cannot be used.)
 function abortOnDisconnect(res: Response): AbortController {
   const controller = new AbortController();
-  res.on('close', () => controller.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
   return controller;
 }
 
@@ -182,9 +184,9 @@ app.post('/api/repo/refine', aiLimit, async (req: Request, res: Response) => {
   const { signal } = abortOnDisconnect(res);
   try {
     const updated = await refineSimulation(currentHtml, instruction.slice(0, 1200), snapshot, analysis, signal);
-    res.json(updated);
+    if (!signal.aborted && !res.headersSent) res.json(updated);
   } catch (err) {
-    if (!signal.aborted) res.status(502).json({ error: formatGeminiError(err) });
+    if (!signal.aborted && !res.headersSent) res.status(502).json({ error: formatGeminiError(err) });
   }
 });
 

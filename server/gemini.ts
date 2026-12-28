@@ -1,4 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
+import { extractHtmlDocument } from './html.ts';
+import { limitTree } from './tree.ts';
 import type {
   RepoAnalysis,
   RepoSnapshot,
@@ -7,7 +9,7 @@ import type {
   SimulationResult,
 } from '../shared/types.ts';
 
-const MODEL_NAME = 'gemini-helium';
+const MODEL_NAME = 'gemini-3.5-flash-lite';
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -26,6 +28,9 @@ function getAiClient(): GoogleGenAI {
 }
 
 export function formatGeminiError(err: unknown): string {
+  // GitHub failures already have a clear message of their own
+  if (err instanceof Error && err.name === 'GitHubError') return err.message;
+
   const raw = err instanceof Error ? err.message : String(err);
   if (/PERMISSION_DENIED|403|API_KEY_INVALID|API key not valid/i.test(raw)) {
     return 'Gemini API authentication failed. Check or update GEMINI_API_KEY in Settings > Secrets.';
@@ -47,8 +52,7 @@ function buildRepoContext(snapshot: RepoSnapshot, maxFiles = 8, maxPerFile = 420
     .map(([lang, bytes]) => `${lang} (${bytes}B)`)
     .join(', ');
 
-  const treePreview = tree
-    .slice(0, 80)
+  const treePreview = limitTree(tree, 80)
     .map((n) => `${n.type === 'tree' ? '[D]' : '   '} ${n.path}`)
     .join('\n');
 
@@ -69,19 +73,6 @@ function buildRepoContext(snapshot: RepoSnapshot, maxFiles = 8, maxPerFile = 420
     'FILES:',
     filesText || '(none)',
   ].join('\n');
-}
-
-function stripHtmlFence(raw: string): string {
-  let text = raw.trim();
-  const fenced = text.match(/```(?:html)?\s*([\s\S]*?)\s*```/i);
-  if (fenced) {
-    text = fenced[1].trim();
-  }
-  const docIdx = text.search(/<!doctype\s+html|<html[\s>]/i);
-  if (docIdx > 0) {
-    text = text.slice(docIdx).trim();
-  }
-  return text;
 }
 
 function extractSimulationMeta(html: string, fallbackName: string): { summary: string; hints: string[] } {
@@ -206,7 +197,7 @@ Inside <head>, include these two meta tags:
 <meta name="repolens-hints" content="First interaction to try|Second interaction to try|Third interaction to try">
 
 Strict speed & quality rules:
-1. Keep the code crisp, clean, and fast (~180 to 320 total lines) — high polish, zero bloat or repetitive SVG paths.
+1. Keep the code crisp, polished, and concise (~160 to 260 lines, under 14KB total) — rich interactivity, zero bloat or repetitive SVG paths.
 2. Zero external requests: NO CDNs, Google Fonts, external JS/CSS/images, or fetch(). Use clean system fonts, tight modern CSS, tiny inline SVGs, and pure vanilla ES6 JS.
 3. Sandbox safe: NEVER touch window.parent, window.top, localStorage, sessionStorage, indexedDB, cookies, alert(), confirm(), or prompt(). Keep state purely in JS memory.
 4. Make every control genuinely interactive (tabs, buttons, search/filter, forms, toggles, live terminal commands, API tester, canvas drawing, or playground) with real domain-authentic sample data grounded in the repo.
@@ -255,10 +246,7 @@ export async function generateSimulationStream(
   }
 
   onProgress(rawOutput.length);
-  const cleanedHtml = stripHtmlFence(rawOutput);
-  if (!cleanedHtml || !cleanedHtml.includes('<')) {
-    throw new Error('Generated simulation HTML was incomplete. Please try again.');
-  }
+  const cleanedHtml = extractHtmlDocument(rawOutput);
 
   const meta = extractSimulationMeta(cleanedHtml, snapshot.metadata.name);
   return {
@@ -295,10 +283,7 @@ export async function refineSimulation(
   }, { signal });
 
   const rawOutput = interaction.output_text?.trim() || '';
-  const cleanedHtml = stripHtmlFence(rawOutput);
-  if (!cleanedHtml || !cleanedHtml.includes('<')) {
-    throw new Error('Updated simulation HTML was incomplete. Please try again.');
-  }
+  const cleanedHtml = extractHtmlDocument(rawOutput);
 
   const meta = extractSimulationMeta(cleanedHtml, analysis.appName);
   return {

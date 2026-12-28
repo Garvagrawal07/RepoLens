@@ -349,7 +349,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#f6f7f9] text-slate-900">
       {/* Top Bar Contract: Brand wordmark — concise nav links — 1 primary action */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-slate-200">
-        <div className="max-w-[1440px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-[1440px] mx-auto px-5 md:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-8 gap-y-2">
           <button
             type="button"
             onClick={() => setView('home')}
@@ -358,7 +358,7 @@ export default function App() {
             RepoLens
           </button>
 
-          <nav className="hidden sm:flex items-center gap-7 text-[14px] font-medium">
+          <nav className="order-last w-full justify-center sm:order-none sm:w-auto flex items-center gap-7 text-[14px] font-medium">
             <button
               type="button"
               onClick={() => setView('home')}
@@ -799,10 +799,22 @@ export default function App() {
                   </button>
                 </div>
 
-                {activeTab === 'preview' && snapshot && analysis && simulation && (
+                {activeTab === 'preview' && snapshot && simulation && (
                   <PreviewPane
                     snapshot={snapshot}
-                    analysis={analysis}
+                    analysis={analysis || {
+                      appName: snapshot.metadata.name,
+                      tagline: snapshot.metadata.description,
+                      summary: snapshot.metadata.description,
+                      appType: 'web-app',
+                      techStack: [snapshot.metadata.language],
+                      entryPoints: [],
+                      architectureNodes: [],
+                      coreFlows: [],
+                      simulatedFeatures: [],
+                      keyInsights: [],
+                      refinementSuggestions: [],
+                    }}
                     simulation={simulation}
                     refining={refining}
                     refineError={refineError}

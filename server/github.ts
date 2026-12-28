@@ -1,4 +1,6 @@
 import type { RepoFile, RepoMetadata, RepoSnapshot, RepoTreeNode } from '../shared/types.ts';
+import { readTextCapped } from './readText.ts';
+import { limitTree } from './tree.ts';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com';
@@ -53,6 +55,10 @@ const TEXT_CODE_EXTS = new Set([
   '.yml', '.yaml', '.toml', '.ini', '.env', '.sql', '.graphql', '.prisma',
 ]);
 
+export class GitHubError extends Error {
+  override name = 'GitHubError';
+}
+
 export interface ParsedGitHubRepo {
   owner: string;
   repo: string;
@@ -62,7 +68,7 @@ export interface ParsedGitHubRepo {
 export function parseGitHubUrl(rawInput: string): ParsedGitHubRepo {
   const input = (rawInput || '').trim();
   if (!input) {
-    throw new Error('Please enter a public GitHub repository URL (for example, https://github.com/vercel/swr).');
+    throw new GitHubError('Please enter a public GitHub repository URL (for example, https://github.com/vercel/swr).');
   }
 
   let candidate = input;
@@ -76,21 +82,21 @@ export function parseGitHubUrl(rawInput: string): ParsedGitHubRepo {
   try {
     parsed = new URL(candidate);
   } catch {
-    throw new Error('Invalid URL format. Paste a GitHub URL like https://github.com/owner/repo.');
+    throw new GitHubError('Invalid URL format. Paste a GitHub URL like https://github.com/owner/repo.');
   }
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('Only http and https GitHub URLs are supported.');
+    throw new GitHubError('Only http and https GitHub URLs are supported.');
   }
 
   const host = parsed.hostname.toLowerCase();
   if (host !== 'github.com' && host !== 'www.github.com') {
-    throw new Error('Only public github.com repositories are supported.');
+    throw new GitHubError('Only public github.com repositories are supported.');
   }
 
   const parts = parsed.pathname.split('/').filter(Boolean);
   if (parts.length < 2) {
-    throw new Error('Include both owner and repository name (for example, https://github.com/owner/repo).');
+    throw new GitHubError('Include both owner and repository name (for example, https://github.com/owner/repo).');
   }
 
   const owner = parts[0];
@@ -106,7 +112,7 @@ export function parseGitHubUrl(rawInput: string): ParsedGitHubRepo {
     !SEGMENT_REGEX.test(owner) ||
     !SEGMENT_REGEX.test(repo)
   ) {
-    throw new Error('Repository owner or name contains unsupported characters.');
+    throw new GitHubError('Repository owner or name contains unsupported characters.');
   }
 
   let branch: string | undefined;
@@ -120,17 +126,33 @@ export function parseGitHubUrl(rawInput: string): ParsedGitHubRepo {
   return { owner, repo, branch };
 }
 
-function getGitHubHeaders(accept = 'application/vnd.github+json'): Record<string, string> {
+function getGitHubHeaders(includeAuth = true, accept = 'application/vnd.github+json'): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: accept,
     'User-Agent': 'RepoLens-App/1.0',
     'X-GitHub-Api-Version': '2022-11-28',
   };
   const token = process.env.GITHUB_TOKEN?.trim();
-  if (token) {
+  const isPlaceholder = !token || /^my[_-]/i.test(token) || /^your[_-]/i.test(token);
+  if (includeAuth && token && !isPlaceholder) {
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+
+async function githubApiFetch(url: string, timeoutMs = 12_000): Promise<Response> {
+  const headersWithAuth = getGitHubHeaders(true);
+  const res = await fetch(url, {
+    headers: headersWithAuth,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (res.status === 401 && headersWithAuth.Authorization) {
+    return fetch(url, {
+      headers: getGitHubHeaders(false),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+  return res;
 }
 
 function getExtension(filePath: string): string {
@@ -236,7 +258,7 @@ function scoreKeyFile(node: RepoTreeNode): number {
 function sanitizeRelativeFilePath(filePath: string): string {
   const cleaned = (filePath || '').trim().replace(/^\/+/, '');
   if (!cleaned || cleaned.includes('..') || cleaned.includes('\\') || cleaned.includes('\0')) {
-    throw new Error('Invalid repository file path.');
+    throw new GitHubError('Invalid repository file path.');
   }
   return cleaned;
 }
@@ -250,10 +272,10 @@ export async function fetchRawRepoFile(
 ): Promise<RepoFile> {
   const isSegment = (s: string) => SEGMENT_REGEX.test(s) && s !== '.' && s !== '..';
   if (!isSegment(owner) || !isSegment(repo)) {
-    throw new Error('Invalid repository identifier.');
+    throw new GitHubError('Invalid repository identifier.');
   }
   if (branch.split('/').some((part) => !part || part === '.' || part === '..')) {
-    throw new Error('Invalid branch name.');
+    throw new GitHubError('Invalid branch name.');
   }
   const safePath = sanitizeRelativeFilePath(filePath);
   const encodedBranch = branch.split('/').map(encodeURIComponent).join('/');
@@ -266,14 +288,13 @@ export async function fetchRawRepoFile(
   });
 
   if (!res.ok) {
-    throw new Error(`Unable to fetch ${safePath} (HTTP ${res.status}).`);
+    throw new GitHubError(`Unable to fetch ${safePath} (HTTP ${res.status}).`);
   }
 
-  const text = await res.text();
-  const truncated = text.length > maxChars;
+  const { text, truncated } = await readTextCapped(res, maxChars);
   return {
     path: safePath,
-    content: truncated ? `${text.slice(0, maxChars)}\n\n... [truncated]` : text,
+    content: truncated ? `${text}\n\n... [truncated]` : text,
     size: text.length,
     truncated,
   };
@@ -283,23 +304,20 @@ export async function fetchGitHubRepository(rawUrl: string): Promise<RepoSnapsho
   const parsed = parseGitHubUrl(rawUrl);
   const repoEndpoint = `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
 
-  const metaRes = await fetch(repoEndpoint, {
-    headers: getGitHubHeaders(),
-    signal: AbortSignal.timeout(12_000),
-  });
+  const metaRes = await githubApiFetch(repoEndpoint, 12_000);
 
   if (metaRes.status === 404) {
-    throw new Error(`Repository "${parsed.owner}/${parsed.repo}" was not found or is private.`);
+    throw new GitHubError(`Repository "${parsed.owner}/${parsed.repo}" was not found or is private.`);
   }
   if (metaRes.status === 403) {
     const remaining = metaRes.headers.get('x-ratelimit-remaining');
     if (remaining === '0') {
-      throw new Error('GitHub public API rate limit reached. Try again in a few minutes or configure GITHUB_TOKEN on the server.');
+      throw new GitHubError('GitHub public API rate limit reached. Try again in a few minutes or configure GITHUB_TOKEN on the server.');
     }
-    throw new Error(`Access denied while fetching "${parsed.owner}/${parsed.repo}" from GitHub.`);
+    throw new GitHubError(`Access denied while fetching "${parsed.owner}/${parsed.repo}" from GitHub.`);
   }
   if (!metaRes.ok) {
-    throw new Error(`GitHub returned HTTP ${metaRes.status} while loading repository metadata.`);
+    throw new GitHubError(`GitHub returned HTTP ${metaRes.status} while loading repository metadata.`);
   }
 
   const repoJson = (await metaRes.json()) as {
@@ -327,23 +345,18 @@ export async function fetchGitHubRepository(rawUrl: string): Promise<RepoSnapsho
   let treeRes: globalThis.Response | null = null;
   for (let n = parts.length; n > 0 && n > parts.length - 5; n--) {
     branch = parts.slice(0, n).join('/');
-    treeRes = await fetch(`${repoEndpoint}/git/trees/${encodeURIComponent(branch)}?recursive=1`, {
-      headers: getGitHubHeaders(),
-      signal: AbortSignal.timeout(14_000),
-    });
+    const encodedBranch = branch.split('/').map(encodeURIComponent).join('/');
+    treeRes = await githubApiFetch(`${repoEndpoint}/git/trees/${encodedBranch}?recursive=1`, 14_000);
     if (treeRes.status !== 404) break;
   }
 
   if (!treeRes?.ok) {
-    throw new Error(
+    throw new GitHubError(
       `Could not load the file tree for "${parsed.owner}/${parsed.repo}" (HTTP ${treeRes?.status}). Check the branch name or try again later.`
     );
   }
 
-  const langRes = await fetch(`${repoEndpoint}/languages`, {
-    headers: getGitHubHeaders(),
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => null);
+  const langRes = await githubApiFetch(`${repoEndpoint}/languages`, 10_000).catch(() => null);
 
   const treeJson = (await treeRes.json()) as {
     tree?: Array<{ path: string; type: string; size?: number }>;
@@ -416,7 +429,7 @@ export async function fetchGitHubRepository(rawUrl: string): Promise<RepoSnapsho
 
   return {
     metadata,
-    tree: treeNodes.slice(0, 350),
+    tree: limitTree(treeNodes, 350),
     treeTruncated: treeTruncated || treeNodes.length > 350,
     keyFiles: fetchedFiles,
     languages,
