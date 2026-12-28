@@ -4,14 +4,16 @@ import type { RepoFile, RepoSnapshot } from '../../shared/types.ts';
 
 interface FileExplorerProps {
   snapshot: RepoSnapshot;
+  sessionId: string | null;
   selectedPath: string | null;
   onSelectPath: (path: string) => void;
 }
 
-export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplorerProps) {
+export function FileExplorer({ snapshot, sessionId, selectedPath, onSelectPath }: FileExplorerProps) {
   const [filter, setFilter] = useState('');
   const [loadedFile, setLoadedFile] = useState<RepoFile | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingFull, setLoadingFull] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -23,7 +25,11 @@ export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplo
     return map;
   }, [snapshot.keyFiles]);
 
-  const activePath = selectedPath || snapshot.keyFiles[0]?.path || snapshot.tree.find((n) => n.type === 'blob')?.path || null;
+  const activePath =
+    selectedPath ||
+    snapshot.keyFiles[0]?.path ||
+    snapshot.tree.find((n) => n.type === 'blob')?.path ||
+    null;
 
   const filteredTree = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -31,26 +37,36 @@ export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplo
       if (!q) return true;
       return node.path.toLowerCase().includes(q);
     });
-    return items.slice(0, 200);
+    return items.slice(0, 220);
   }, [snapshot.tree, filter]);
 
   useEffect(() => {
     if (!activePath) {
       setLoadedFile(null);
+      setLoadingFull(false);
       return;
     }
 
     const cached = keyFileMap.get(activePath);
+    const needsFullFetch = !cached || cached.truncated || cached.excerpted;
+
+    // Show cached content right away if available, then upgrade to full file when truncated (2.1)
     if (cached) {
       setLoadedFile(cached);
       setError(null);
       setLoading(false);
+    } else {
+      setLoading(true);
+      setError(null);
+    }
+
+    if (!needsFullFetch) {
+      setLoadingFull(false);
       return;
     }
 
     let cancelled = false;
-    setLoading(true);
-    setError(null);
+    if (cached) setLoadingFull(true);
 
     const params = new URLSearchParams({
       owner: snapshot.metadata.owner,
@@ -58,6 +74,7 @@ export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplo
       branch: snapshot.metadata.defaultBranch,
       path: activePath,
     });
+    if (sessionId) params.set('sessionId', sessionId);
 
     fetch(`/api/repo/file?${params.toString()}`)
       .then(async (res) => {
@@ -71,19 +88,23 @@ export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplo
         if (!cancelled) {
           setLoadedFile(file);
           setLoading(false);
+          setLoadingFull(false);
         }
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Unable to load file.');
+          if (!cached) {
+            setError(err instanceof Error ? err.message : 'Unable to load file.');
+          }
           setLoading(false);
+          setLoadingFull(false);
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [activePath, keyFileMap, snapshot.metadata.owner, snapshot.metadata.name, snapshot.metadata.defaultBranch]);
+  }, [activePath, keyFileMap, sessionId, snapshot.metadata.owner, snapshot.metadata.name, snapshot.metadata.defaultBranch]);
 
   const handleCopy = () => {
     if (!loadedFile?.content) return;
@@ -172,7 +193,12 @@ export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplo
             </span>
             {loadedFile && (
               <span className="text-[12px] text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
-                · {lines.length} lines{loadedFile.truncated ? ' (truncated)' : ''}
+                · {lines.length} lines
+                {loadingFull
+                  ? ' · loading full file...'
+                  : loadedFile.truncated
+                    ? ' (capped)'
+                    : ''}
               </span>
             )}
           </div>
@@ -192,7 +218,7 @@ export function FileExplorer({ snapshot, selectedPath, onSelectPath }: FileExplo
           {loading ? (
             <div className="flex items-center justify-center gap-2.5 h-64 text-[13.5px] text-slate-500">
               <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
-              Fetching file from GitHub...
+              Fetching full file from GitHub...
             </div>
           ) : error ? (
             <div className="p-6 text-[13.5px] text-red-700">{error}</div>

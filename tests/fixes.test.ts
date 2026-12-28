@@ -5,7 +5,7 @@ import { fetchGitHubRepository } from '../server/github.ts';
 import { extractHtmlDocument } from '../server/html.ts';
 import { readTextCapped } from '../server/readText.ts';
 import { limitTree } from '../server/tree.ts';
-import { withCsp } from '../src/lib/sandbox.ts';
+import { withCsp, withPreviewSandbox } from '../src/lib/sandbox.ts';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const meta = { owner: { login: 'o' }, name: 'r', full_name: 'o/r', default_branch: 'main' };
@@ -89,8 +89,19 @@ test('a small file is returned whole', async () => {
   assert.deepEqual(await readTextCapped(new Response('héllo'), 5), { text: 'héllo', truncated: false });
 });
 
-test('withCsp injects CSP meta tag inside <head> once', () => {
-  const once = withCsp(doc);
-  assert.match(once, /http-equiv="Content-Security-Policy"/);
-  assert.equal(withCsp(once), once);
+test('withCsp injects strict CSP meta tag first and strips permissive existing CSP tags', () => {
+  const malicious = '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src * \'unsafe-eval\'"><title>x</title></head><body>ok</body></html>';
+  const secured = withCsp(malicious);
+  const matches = secured.match(/http-equiv="Content-Security-Policy"/gi) ?? [];
+  assert.equal(matches.length, 1);
+  assert.ok(secured.includes("default-src 'none'"));
+  assert.ok(!secured.includes("default-src *"));
+  assert.equal(withCsp(secured).match(/http-equiv="Content-Security-Policy"/gi)?.length, 1);
+});
+
+test('withPreviewSandbox places strict CSP ahead of runtime bridge script', () => {
+  const wrapped = withPreviewSandbox(doc);
+  const cspIdx = wrapped.indexOf("default-src 'none'");
+  const bridgeIdx = wrapped.indexOf('repolens-runtime-error');
+  assert.ok(cspIdx > 0 && bridgeIdx > cspIdx);
 });

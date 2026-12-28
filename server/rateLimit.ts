@@ -1,10 +1,9 @@
 import type { Request, RequestHandler, Response } from 'express';
 
-// Simple in-memory per-IP sliding-window rate limiter.
+// Per-IP sliding-window rate limiter with standard rate-limit response headers.
 export function rateLimit(maxRequests: number, windowMs: number): RequestHandler {
   const hits = new Map<string, number[]>();
 
-  // Periodically drop stale entries so memory stays bounded.
   const timer = setInterval(() => {
     const cutoff = Date.now() - windowMs;
     for (const [key, timestamps] of hits) {
@@ -21,15 +20,26 @@ export function rateLimit(maxRequests: number, windowMs: number): RequestHandler
     const cutoff = now - windowMs;
     const recent = (hits.get(key) ?? []).filter((ts) => ts > cutoff);
 
+    const oldestInWindow = recent[0] ?? now;
+    const resetAtSec = Math.ceil((oldestInWindow + windowMs) / 1000);
+    const remaining = Math.max(0, maxRequests - recent.length);
+
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(resetAtSec));
+
     if (recent.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, resetAtSec - Math.floor(now / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({
-        error: 'Too many requests. Please wait a moment and try again.',
+        error: `Too many requests. Please wait ${retryAfterSec}s and try again.`,
       });
       return;
     }
 
     recent.push(now);
     hits.set(key, recent);
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - recent.length)));
     next();
   };
 }
